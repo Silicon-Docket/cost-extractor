@@ -1,0 +1,44 @@
+[package]
+name = "cost-extractor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Portable desktop app that extracts USD amounts from documents and produces an Excel report"
+license = "MIT"
+
+[lib]
+name = "cost_extractor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "CostExtractor"
+path = "src/main.rs"
+
+[features]
+default = []
+handwriting = ["dep:ort", "dep:tokenizers"]
+
+[dependencies]
+chrono = "0.4"
+fancy-regex = "0.22"
+regex-syntax = "0.8"
+rust_decimal = "1.43"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp"] }
+hayro = "0.10"
+pdf-extract = "0.12"
+tempfile = "3"
+rust_xlsxwriter = "0.107"
+eframe = "0.38"
+rfd = "0.18"
+
+ort = { version = "2.0.0-rc.10", optional = true, default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native"] }
+tokenizers = { version = "0.21", optional = true, default-features = false, features = ["onig"] }
+
+[dev-dependencies]
+calamine = "0.40"
+fontdue = "0.9"
+
+[profile.release]
+strip = true

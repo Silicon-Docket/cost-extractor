@@ -20,6 +20,20 @@ to export the `.xlsx`. The preview table shows every match before you export.
 A file you add that the app can't read is listed with a `SKIPPED` status and
 the reason, rather than being dropped silently.
 
+### Headless export (CLI)
+
+The same pipeline and full workbook can be produced without opening the GUI:
+
+```bash
+CostExtractor --export report.xlsx invoice.pdf scans-folder/ bundle.zip
+```
+
+Pass `--no-ocr` to skip OCR on scanned pages/images. The workbook has the same
+five sheets as **Save Report...** (Summary, Details, Categories, Revisions,
+Spend By Month), with default category and date rules applied for suggestions.
+A per-document summary and the grand total are printed to stdout; progress
+messages go to stderr.
+
 ### How much to trust each amount
 
 Amounts read from a document's text layer are exact. Amounts recovered by
@@ -103,8 +117,10 @@ same page it flagged one amount Tesseract had read correctly.
 
 To install:
 
-1. `pip install -r requirements-handwriting.txt` (onnxruntime + tokenizers,
-   deliberately kept out of the main requirements).
+1. Build with the optional `handwriting` Cargo feature:
+   `cargo build --release --features handwriting` (enables the optional
+   `ort` + `tokenizers` crates; they are deliberately kept out of the default
+   build).
 2. Create `vendor/trocr/` and put three files in it, from
    [Xenova/trocr-small-handwritten](https://huggingface.co/Xenova/trocr-small-handwritten):
    `onnx/encoder_model_quantized.onnx`, `onnx/decoder_model_quantized.onnx`
@@ -116,9 +132,9 @@ absent — the state every released build ships in — nothing changes and the
 review pane simply shows no second reading. To remove it, delete
 `vendor/trocr/`.
 
-Packaged builds do not include the model. To bundle it, add
-`vendor/trocr` to the PyInstaller spec's `datas` as `trocr`, the same way
-`vendor/tesseract` is handled.
+Packaged builds do not include the model. To bundle it, place `vendor/trocr`
+as a `trocr` folder next to the executable (on macOS, in
+`Contents/Resources/trocr`), the same way `tesseract` is handled.
 
 ### Adding a custom money-format pattern
 
@@ -281,12 +297,11 @@ Label:   Day-first (dotted)
 
 ## Dev setup
 
-```
-python -m venv .venv
-# Windows
-.venv\Scripts\pip install -r requirements.txt -r requirements-dev.txt
-# macOS
-.venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+Requires a Rust toolchain (Rust 1.92 or newer, edition 2024); the desktop UI
+uses `eframe`/`egui`.
+
+```bash
+cargo build
 ```
 
 ### Vendoring Tesseract OCR (one-time, not checked into git)
@@ -337,46 +352,48 @@ result runs without Homebrew installed. Verify with
 `cd /tmp && /path/to/vendor/tesseract-macos/tesseract --version` (running
 from an unrelated directory rules out anything still resolving via cwd).
 
-Tests that need OCR (`tests/test_pdf_extractor.py`'s scanned-PDF test) skip
-automatically if the platform-appropriate vendored `tesseract` binary isn't
-present.
+Tests that need OCR (the scanned-PDF and image tests) skip automatically if
+neither the platform-appropriate vendored `tesseract` binary nor a
+`tesseract` on `PATH` is available.
 
 ## Running the tests
 
-```
-.venv\Scripts\python -m pytest   # Windows
-.venv/bin/python -m pytest       # macOS
+```bash
+cargo test
 ```
 
 ## Running from source
 
-```
-.venv\Scripts\python -m cost_extractor.main   # Windows
-.venv/bin/python -m cost_extractor.main       # macOS
+```bash
+cargo run
 ```
 
 ## Building the portable app
 
 ```bash
 # Windows
-.venv\Scripts\pip install pyinstaller
-.venv\Scripts\python -m PyInstaller build\cost_extractor.spec --noconfirm --clean
+cargo build --release
+# Then assemble the portable folder: dist\CostExtractor\CostExtractor.exe
+# next to a copy of vendor\tesseract as dist\CostExtractor\tesseract\
 
 # macOS
-.venv/bin/pip install pyinstaller
-.venv/bin/python -m PyInstaller build/cost_extractor_macos.spec --noconfirm --clean
+cargo build --release
+# Create dist/CostExtractor.app/Contents/{MacOS,Resources}:
+#   Contents/MacOS/CostExtractor        <- target/release/CostExtractor
+#   Contents/Resources/tesseract-macos/ <- vendor/tesseract-macos
+#   Contents/Info.plist (CFBundleShortVersionString, CFBundleExecutable, ...)
 ```
 
-A macOS app built this way reports version `0.0.0` in Finder's Get Info —
-that marks it as a local dev build. Release builds get their version from
-the git tag, which the workflow passes to the spec as
-`COST_EXTRACTOR_VERSION`.
+A macOS app built without a version stamp reports `0.0.0` in Finder's Get
+Info — that marks it as a local dev build. Release builds get their version
+from the git tag, which the workflow writes into `Info.plist` as
+`CFBundleShortVersionString`.
 
 Windows output: `dist\CostExtractor\CostExtractor.exe` — the whole
 `dist\CostExtractor` folder is portable, copy it anywhere (including a USB
-drive) and run the exe directly; no installer needed. Onedir (not onefile)
-is used deliberately: bundling Tesseract in a onefile build would force a
-slow extract-to-temp on every launch.
+drive) and run the exe directly; no installer needed. Keeping the executable
+and vendored Tesseract in one folder avoids any extract-to-temp step on
+launch.
 
 macOS output: `dist/CostExtractor.app` — copy it anywhere (e.g. `/Applications`)
 and double-click to run. Since it isn't code-signed or notarized (no Apple
@@ -392,7 +409,7 @@ still doesn't work, clear the quarantine flag directly:
 Prebuilt releases are published automatically via GitHub Actions
 (`.github/workflows/release.yml`). To cut one:
 
-```
+```bash
 git tag v1.0.0
 git push origin v1.0.0
 ```
