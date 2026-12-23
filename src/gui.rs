@@ -1,8 +1,10 @@
 //! Desktop UI state (reviewable without a window) plus the egui front-end.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
@@ -49,6 +51,7 @@ pub struct AppState {
     custom_date_rule_count: usize,
     second_opinions: HashMap<MatchKey, Option<String>>,
     pub handwriting_backend: HandwritingBackend,
+    preview_cache: RefCell<Option<Rc<Vec<Vec<String>>>>>,
     pub review_index: usize,
     pub category_review_index: usize,
     pub spend_date_review_index: usize,
@@ -76,6 +79,7 @@ impl AppState {
             custom_date_rule_count: 0,
             second_opinions: HashMap::new(),
             handwriting_backend: HandwritingBackend::default(),
+            preview_cache: RefCell::new(None),
             review_index: 0,
             category_review_index: 0,
             spend_date_review_index: 0,
@@ -204,11 +208,11 @@ impl AppState {
             Some(v) => v,
             None => return Some("Enter an amount, e.g. 940.00 or ($200.00)".to_string()),
         };
-        let m = match self.get_match_mut(key) {
-            Some(m) => m,
-            None => return Some("Match is no longer available.".to_string()),
+        let Some(m) = self.get_match_mut(key) else {
+            return Some("Match is no longer available.".to_string());
         };
         record_revision(&mut m.value_revisions, value, note, None);
+        self.invalidate_preview();
         None
     }
 
@@ -222,6 +226,7 @@ impl AppState {
         if let Some(m) = self.get_match_mut(key) {
             record_revision(&mut m.value_revisions, value, Some(stored), None);
         }
+        self.invalidate_preview();
     }
 
     /// What the optional handwriting model makes of the same crop.
@@ -557,12 +562,17 @@ impl AppState {
 
     pub fn set_result(&mut self, result: PipelineResult) {
         self.last_result = Some(result);
+        self.invalidate_preview();
         self.category_suggestions.clear();
         self.second_opinions.clear();
         self.date_suggestions.clear();
         self.review_index = 0;
         self.category_review_index = 0;
         self.spend_date_review_index = 0;
+    }
+
+    fn invalidate_preview(&self) {
+        *self.preview_cache.borrow_mut() = None;
     }
 
     pub fn export_report(&self, path: &Path) -> Option<String> {
@@ -596,7 +606,23 @@ impl AppState {
 
     // ---- preview rows (shared by GUI and tests) ----
 
+    /// Cached preview rows; recomputed only after a result or correction
+    /// changes. The GUI uses this directly to avoid rebuilding every row on
+    /// each repaint.
+    pub fn preview_rows_shared(&self) -> Rc<Vec<Vec<String>>> {
+        if let Some(cached) = self.preview_cache.borrow().as_ref() {
+            return Rc::clone(cached);
+        }
+        let rows = Rc::new(self.build_preview_rows());
+        *self.preview_cache.borrow_mut() = Some(Rc::clone(&rows));
+        rows
+    }
+
     pub fn preview_rows(&self) -> Vec<Vec<String>> {
+        (*self.preview_rows_shared()).clone()
+    }
+
+    fn build_preview_rows(&self) -> Vec<Vec<String>> {
         let Some(result) = &self.last_result else {
             return Vec::new();
         };
@@ -1355,7 +1381,7 @@ impl CostExtractorApp {
     fn preview_section(&mut self, ui: &mut egui::Ui) {
         ui.group(|ui| {
             ui.strong("Preview");
-            let rows = self.state.preview_rows();
+            let rows = self.state.preview_rows_shared();
             egui::ScrollArea::both()
                 .id_salt("preview_scroll")
                 .max_height(280.0)
@@ -1377,7 +1403,7 @@ impl CostExtractorApp {
                                 ui.strong(header);
                             }
                             ui.end_row();
-                            for row in rows {
+                            for row in rows.iter() {
                                 for cell in row {
                                     ui.label(cell);
                                 }

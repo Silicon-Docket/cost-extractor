@@ -1,7 +1,7 @@
 //! Regex-based rule engine for detecting spend dates in text.
 
 use std::cmp::Reverse;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::NaiveDate;
 use fancy_regex::{Captures, Regex, RegexBuilder};
@@ -67,19 +67,25 @@ const NUMERIC_DATE_PATTERN: &str =
 
 /// Fresh instances every call -- same mutation-isolation reasoning as
 /// `money_parser::default_rules()`: `DateRule.enabled` is mutated in place by
-/// the GUI, so callers must never share a cached list.
+/// the GUI, so callers must never share a cached list of rule instances. The
+/// compiled regex is immutable and shared.
 pub fn default_rules() -> Vec<DateRule> {
-    vec![
-        DateRule::compile(
-            "numeric_date",
-            "Numeric date (MM/DD/YYYY, MM-DD-YYYY)",
-            NUMERIC_DATE_PATTERN,
-            0,
-            true,
-            true,
-        )
-        .expect("built-in date pattern compiles"),
-    ]
+    static BUILT_IN: OnceLock<Vec<DateRule>> = OnceLock::new();
+    BUILT_IN
+        .get_or_init(|| {
+            vec![
+                DateRule::compile(
+                    "numeric_date",
+                    "Numeric date (MM/DD/YYYY, MM-DD-YYYY)",
+                    NUMERIC_DATE_PATTERN,
+                    0,
+                    true,
+                    true,
+                )
+                .expect("built-in date pattern compiles"),
+            ]
+        })
+        .clone()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

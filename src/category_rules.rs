@@ -1,6 +1,6 @@
 //! Regex-based rule engine for detecting spend categories in text.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use fancy_regex::{Regex, RegexBuilder};
 
@@ -61,25 +61,30 @@ impl CategoryRule {
 
 /// A small illustrative starter set, not a template meant to fit every case
 /// -- editable and removable like everything else here. Fresh instances
-/// every call, matching `money_parser::default_rules()`'s reasoning.
+/// every call, sharing only the immutable compiled regexes.
 pub fn default_rules() -> Vec<CategoryRule> {
-    vec![
-        CategoryRule::compile(
-            "materials",
-            "Materials",
-            r"\bmaterials?\b|\bsupplies\b",
-            0,
-            true,
-            true,
-        )
-        .expect("built-in category pattern compiles"),
-        CategoryRule::compile("labor", "Labor", r"\blabor\b|\bhours?\b", 1, true, true)
-            .expect("built-in category pattern compiles"),
-        CategoryRule::compile("travel", "Travel", r"\btravel\b|\bmileage\b", 2, true, true)
-            .expect("built-in category pattern compiles"),
-        CategoryRule::compile("fees", "Fees", r"\bfees?\b|\bsurcharge\b", 3, true, true)
-            .expect("built-in category pattern compiles"),
-    ]
+    static BUILT_IN: OnceLock<Vec<CategoryRule>> = OnceLock::new();
+    BUILT_IN
+        .get_or_init(|| {
+            vec![
+                CategoryRule::compile(
+                    "materials",
+                    "Materials",
+                    r"\bmaterials?\b|\bsupplies\b",
+                    0,
+                    true,
+                    true,
+                )
+                .expect("built-in category pattern compiles"),
+                CategoryRule::compile("labor", "Labor", r"\blabor\b|\bhours?\b", 1, true, true)
+                    .expect("built-in category pattern compiles"),
+                CategoryRule::compile("travel", "Travel", r"\btravel\b|\bmileage\b", 2, true, true)
+                    .expect("built-in category pattern compiles"),
+                CategoryRule::compile("fees", "Fees", r"\bfees?\b|\bsurcharge\b", 3, true, true)
+                    .expect("built-in category pattern compiles"),
+            ]
+        })
+        .clone()
 }
 
 /// The best category label for one line of text, or None if nothing matches.

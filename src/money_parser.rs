@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use fancy_regex::{Captures, Regex, RegexBuilder};
@@ -162,43 +162,49 @@ pub fn generic_normalizer(caps: &Captures<'_, str>) -> Option<Decimal> {
 /// Returns a fresh list of built-in rule instances on every call.
 ///
 /// `MoneyFormatRule.enabled` is mutated in place by the GUI, so callers must
-/// never share a cached/module-level list of rule instances.
+/// never share a cached list of rule instances. The compiled regexes are
+/// immutable and shared via `Arc`, so they are built once.
 pub fn default_rules() -> Vec<MoneyFormatRule> {
-    vec![
-        MoneyFormatRule::compile(
-            "paren_negative",
-            "Accounting negatives in parentheses (($1,200.00))",
-            PAREN_NEG_PATTERN,
-            NormalizerKind::ParenNegative,
-            0,
-            true,
-            true,
-            true,
-        )
-        .expect("built-in paren negative pattern compiles"),
-        MoneyFormatRule::compile(
-            "shorthand_kmb",
-            "Shorthand K/M/B ($1.5M, $250K, 2.3 million)",
-            SHORTHAND_PATTERN,
-            NormalizerKind::Shorthand,
-            1,
-            true,
-            true,
-            true,
-        )
-        .expect("built-in shorthand pattern compiles"),
-        MoneyFormatRule::compile(
-            "standard",
-            "Standard amounts ($1,234.56, USD 1,234.56)",
-            STANDARD_PATTERN,
-            NormalizerKind::Standard,
-            2,
-            true,
-            true,
-            true,
-        )
-        .expect("built-in standard pattern compiles"),
-    ]
+    static BUILT_IN: OnceLock<Vec<MoneyFormatRule>> = OnceLock::new();
+    BUILT_IN
+        .get_or_init(|| {
+            vec![
+                MoneyFormatRule::compile(
+                    "paren_negative",
+                    "Accounting negatives in parentheses (($1,200.00))",
+                    PAREN_NEG_PATTERN,
+                    NormalizerKind::ParenNegative,
+                    0,
+                    true,
+                    true,
+                    true,
+                )
+                .expect("built-in paren negative pattern compiles"),
+                MoneyFormatRule::compile(
+                    "shorthand_kmb",
+                    "Shorthand K/M/B ($1.5M, $250K, 2.3 million)",
+                    SHORTHAND_PATTERN,
+                    NormalizerKind::Shorthand,
+                    1,
+                    true,
+                    true,
+                    true,
+                )
+                .expect("built-in shorthand pattern compiles"),
+                MoneyFormatRule::compile(
+                    "standard",
+                    "Standard amounts ($1,234.56, USD 1,234.56)",
+                    STANDARD_PATTERN,
+                    NormalizerKind::Standard,
+                    2,
+                    true,
+                    true,
+                    true,
+                )
+                .expect("built-in standard pattern compiles"),
+            ]
+        })
+        .clone()
 }
 
 struct Candidate {

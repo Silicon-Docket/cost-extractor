@@ -5,10 +5,11 @@
 //! word sat and how sure Tesseract was, which is what lets a money match be
 //! traced back to a crop of the page for review.
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use image::RgbImage;
+use image::{ImageEncoder, RgbImage};
 
 use crate::extractors::base::{BoundingBox, PositionedToken};
 use crate::ocr_setup;
@@ -181,27 +182,53 @@ pub fn read_image(image: &RgbImage) -> Result<(String, Vec<PositionedToken>), St
 pub(crate) fn read_image_under_slot(
     image: &RgbImage,
 ) -> Result<(String, Vec<PositionedToken>), String> {
-    let temp_dir = tempfile::Builder::new()
-        .prefix("cx_ocr_")
-        .tempdir()
-        .map_err(|e| format!("could not create OCR temp dir: {e}"))?;
-    let input_path = temp_dir.path().join("input.png");
-    image
-        .save(&input_path)
-        .map_err(|e| format!("could not prepare image for OCR: {e}"))?;
+    let mut png_bytes = Vec::new();
+    {
+        let encoder = image::codecs::png::PngEncoder::new_with_quality(
+            &mut png_bytes,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Adaptive,
+        );
+        encoder
+            .write_image(
+                image.as_raw(),
+                image.width(),
+                image.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .map_err(|e| format!("could not prepare image for OCR: {e}"))?;
+    }
 
     let command = ocr_setup::tesseract_command();
     let tessdata = ocr_setup::get_tessdata_dir();
-    let output = Command::new(&command)
-        .arg(&input_path)
+    let mut child = Command::new(&command)
+        .arg("stdin")
         .arg("stdout")
         .arg("--tessdata-dir")
         .arg(&tessdata)
         .arg("-l")
         .arg("eng")
         .arg("tsv")
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("could not run tesseract ({}): {e}", command.display()))?;
+    let mut child_stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "could not open tesseract stdin".to_string())?;
+
+    let output = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> std::io::Result<()> {
+            child_stdin.write_all(&png_bytes)?;
+            child_stdin.flush()
+        });
+        let output = child.wait_with_output();
+        let _ = writer.join();
+        output
+    })
+    .map_err(|e| format!("could not run tesseract ({}): {e}", command.display()))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

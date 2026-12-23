@@ -787,6 +787,26 @@ fn preview_marks_evidence_and_shows_confidence() {
 }
 
 #[test]
+fn preview_rows_are_cached_and_invalidated_on_correction() {
+    let mut app = AppState::new();
+    load(&mut app, vec![match_record("440.00", Some(84.0))]);
+    let before = app.preview_rows_shared();
+    let before_again = app.preview_rows_shared();
+    assert!(std::rc::Rc::ptr_eq(&before, &before_again));
+    assert!(before.iter().any(|r| r.iter().any(|c| c == "440.00")));
+
+    app.apply_correction((0, 0), "940.00", None);
+    let after = app.preview_rows_shared();
+    assert!(!std::rc::Rc::ptr_eq(&before, &after));
+    assert!(after.iter().any(|r| r.iter().any(|c| c == "940.00")));
+
+    app.accept_reading((0, 0), None);
+    let reviewed = app.preview_rows_shared();
+    assert!(!std::rc::Rc::ptr_eq(&after, &reviewed));
+    assert!(reviewed.iter().any(|r| r.iter().any(|c| c == "checked")));
+}
+
+#[test]
 fn file_dialog_patterns_offer_scan_formats() {
     let app = AppState::new();
     let patterns = app.file_dialog_patterns();
