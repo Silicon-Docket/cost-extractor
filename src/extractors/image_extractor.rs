@@ -43,8 +43,13 @@ pub fn extract(path: &Path, ocr_enabled: bool) -> ExtractionResult {
     }
 
     let owned_path: PathBuf = path.to_path_buf();
-    let page_image: crate::extractors::base::PageImageFactory =
-        Rc::new(move || reopen(&owned_path));
+    let cached_image = Rc::new(std::cell::RefCell::new(Some(rgb)));
+    let page_image: crate::extractors::base::PageImageFactory = Rc::new(move || {
+        if let Some(image) = cached_image.borrow_mut().take() {
+            return Ok(image);
+        }
+        reopen(&owned_path)
+    });
 
     ExtractionResult {
         status: Status::Ok,

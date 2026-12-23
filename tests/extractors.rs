@@ -145,6 +145,33 @@ fn pdf_extract_scanned_with_ocr_falls_back_and_finds_amount() {
 }
 
 #[test]
+fn pdf_multipage_scan_ocr_preserves_page_order() {
+    if common::skip_if_no_tesseract() {
+        return;
+    }
+    let dir = common::temp_dir();
+    let path = common::scanned_image_pdf_pages(dir.path(), 3);
+    let result = pdf_extractor::extract(&path, true);
+    assert_eq!(result.status, Status::Ok, "{:?}", result.error_message);
+    let locations: Vec<&str> = result
+        .segments
+        .iter()
+        .map(|s| s.location.as_str())
+        .collect();
+    assert_eq!(locations, vec!["page 1", "page 2", "page 3"]);
+    for segment in &result.segments {
+        assert_eq!(segment.provenance, Provenance::Ocr);
+        let matches = find_money_matches(&segment.text, &default_rules());
+        assert!(
+            matches.iter().any(|m| m.value == dec("2345.00")),
+            "page {:?} missing amount: {:?}",
+            segment.location,
+            segment.text
+        );
+    }
+}
+
+#[test]
 fn pdf_ocr_segment_carries_positioned_tokens_and_scale() {
     if common::skip_if_no_tesseract() {
         return;

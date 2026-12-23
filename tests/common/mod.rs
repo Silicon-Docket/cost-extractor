@@ -353,6 +353,10 @@ pub fn corrupt_image(dir: &Path) -> PathBuf {
 }
 
 pub fn scanned_image_pdf(dir: &Path) -> PathBuf {
+    scanned_image_pdf_pages(dir, 1)
+}
+
+pub fn scanned_image_pdf_pages(dir: &Path, pages: usize) -> PathBuf {
     let img = draw_text_image(1700, 2200, "Reimbursement due: $2,345.00", 100, 100, 60.0);
     let mut jpeg = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95);
@@ -360,20 +364,40 @@ pub fn scanned_image_pdf(dir: &Path) -> PathBuf {
 
     let mut pdf = PdfBuilder::new();
     let catalog = pdf.add("<< /Type /Catalog /Pages 2 0 R >>");
-    let _pages = pdf.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-    let _page = pdf.add(
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>",
-    );
-    let content = b"q 612 0 0 792 0 0 cm /Im0 Do Q";
-    let _contents = pdf.add_stream("", content);
+    let _pages_placeholder = pdf.add("PAGES_PLACEHOLDER");
+    for _ in 0..pages {
+        pdf.add("PAGE_PLACEHOLDER");
+    }
+    let content_ids: Vec<usize> = (0..pages)
+        .map(|_| pdf.add_stream("", b"q 612 0 0 792 0 0 cm /Im0 Do Q"))
+        .collect();
     let img_dict = format!(
         "/Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
         img.width(),
         img.height()
     );
-    let _image = pdf.add_stream(&img_dict, &jpeg);
+    let image_id = pdf.add_stream(&img_dict, &jpeg);
+
+    let page_ids: Vec<usize> = (3..3 + pages).collect();
+    let kids = page_ids
+        .iter()
+        .map(|id| format!("{id} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    pdf.objects[1] = format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>").into_bytes();
+    for (i, page_id) in page_ids.iter().enumerate() {
+        pdf.objects[*page_id - 1] = format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im0 {image_id} 0 R >> >> /Contents {} 0 R >>",
+            content_ids[i]
+        )
+        .into_bytes();
+    }
     let bytes = pdf.finish(catalog, None);
-    let path = dir.join("scanned.pdf");
+    let path = if pages == 1 {
+        dir.join("scanned.pdf")
+    } else {
+        dir.join(format!("scanned_{pages}.pdf"))
+    };
     fs::write(&path, bytes).unwrap();
     path
 }

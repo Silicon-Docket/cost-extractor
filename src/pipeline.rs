@@ -251,37 +251,33 @@ fn extract_for(path: &std::path::Path, suffix: &str, ocr_enabled: bool) -> Extra
     if suffix == ".docx" {
         return docx_extractor::extract(path);
     }
-    if suffix == ".pdf" {
-        return pdf_extractor::extract(path, ocr_enabled);
-    }
     if is_image_suffix(suffix) {
         return image_extractor::extract(path, ocr_enabled);
     }
     ExtractionResult::error(format!("unsupported file type: {suffix}"))
 }
 
-pub fn process_extraction(
-    discovered: &DiscoveredFile,
-    rules: &[MoneyFormatRule],
-    extraction: ExtractionResult,
-) -> DocumentResult {
-    if extraction.status == Status::Error {
-        return DocumentResult {
-            display_name: discovered.display_name.clone(),
-            status: Status::Error,
-            message: extraction.error_message,
+struct DocumentAccumulator<'a> {
+    display_name: &'a str,
+    rules: &'a [MoneyFormatRule],
+    matches: Vec<MatchRecord>,
+    doc_cursor: usize,
+    full_text_parts: Vec<String>,
+}
+
+impl<'a> DocumentAccumulator<'a> {
+    fn new(display_name: &'a str, rules: &'a [MoneyFormatRule]) -> Self {
+        Self {
+            display_name,
+            rules,
             matches: Vec::new(),
-            subtotal: Decimal::ZERO,
-            full_text: String::new(),
-        };
+            doc_cursor: 0,
+            full_text_parts: Vec::new(),
+        }
     }
 
-    let mut matches: Vec<MatchRecord> = Vec::new();
-    let mut doc_cursor = 0usize;
-    let mut full_text_parts: Vec<String> = Vec::new();
-
-    for segment in extraction.segments {
-        let found = find_money_matches(&segment.text, rules);
+    fn push_segment(&mut self, segment: crate::extractors::base::TextSegment) {
+        let found = find_money_matches(&segment.text, self.rules);
         let evidences: Vec<Option<SpanEvidence>> = found
             .iter()
             .map(|m| evidence_for_span(&segment, m.start, m.end))
@@ -306,7 +302,7 @@ pub fn process_extraction(
                 None
             };
             let mut record = MatchRecord::new(
-                discovered.display_name.clone(),
+                self.display_name.to_string(),
                 segment.location.clone(),
                 m.raw_text,
                 m.rule_id,
@@ -318,23 +314,56 @@ pub fn process_extraction(
             record.render_scale = segment.render_scale;
             record.crop_png = crop;
             record.line_text = line_containing(&segment.text, m.start).to_string();
-            record.doc_offset = doc_cursor + m.start;
-            matches.push(record);
+            record.doc_offset = self.doc_cursor + m.start;
+            self.matches.push(record);
         }
 
-        full_text_parts.push(segment.text.clone());
-        doc_cursor += segment.text.len() + 2;
+        let text_length = segment.text.len();
+        self.full_text_parts.push(segment.text);
+        self.doc_cursor += text_length + 2;
     }
 
-    let subtotal = matches.iter().fold(Decimal::ZERO, |acc, m| acc + m.value);
-    DocumentResult {
-        display_name: discovered.display_name.clone(),
-        status: extraction.status,
-        message: extraction.error_message,
-        matches,
-        subtotal,
-        full_text: full_text_parts.join("\n\n"),
+    fn finish(self, status: Status, message: Option<String>) -> DocumentResult {
+        let subtotal = self
+            .matches
+            .iter()
+            .fold(Decimal::ZERO, |acc, m| acc + m.value);
+        DocumentResult {
+            display_name: self.display_name.to_string(),
+            status,
+            message,
+            matches: self.matches,
+            subtotal,
+            full_text: self.full_text_parts.join("\n\n"),
+        }
     }
+}
+
+fn error_document(display_name: &str, message: Option<String>) -> DocumentResult {
+    DocumentResult {
+        display_name: display_name.to_string(),
+        status: Status::Error,
+        message,
+        matches: Vec::new(),
+        subtotal: Decimal::ZERO,
+        full_text: String::new(),
+    }
+}
+
+pub fn process_extraction(
+    discovered: &DiscoveredFile,
+    rules: &[MoneyFormatRule],
+    extraction: ExtractionResult,
+) -> DocumentResult {
+    if extraction.status == Status::Error {
+        return error_document(&discovered.display_name, extraction.error_message);
+    }
+
+    let mut accumulator = DocumentAccumulator::new(&discovered.display_name, rules);
+    for segment in extraction.segments {
+        accumulator.push_segment(segment);
+    }
+    accumulator.finish(extraction.status, extraction.error_message)
 }
 
 pub fn process_single_file(
@@ -353,12 +382,26 @@ pub fn process_single_file(
         };
     }
 
-    let extraction = match &discovered.path {
-        Some(path) => extract_for(path, &discovered.suffix, ocr_enabled),
-        None => {
-            ExtractionResult::error(format!("missing file path for {}", discovered.display_name))
-        }
+    let Some(path) = &discovered.path else {
+        return error_document(
+            &discovered.display_name,
+            Some(format!("missing file path for {}", discovered.display_name)),
+        );
     };
+
+    if discovered.suffix == ".pdf" {
+        let mut accumulator = DocumentAccumulator::new(&discovered.display_name, rules);
+        let (status, message) =
+            pdf_extractor::extract_streaming(path, ocr_enabled, &mut |segment| {
+                accumulator.push_segment(segment)
+            });
+        if status == Status::Error {
+            return error_document(&discovered.display_name, message);
+        }
+        return accumulator.finish(status, message);
+    }
+
+    let extraction = extract_for(path, &discovered.suffix, ocr_enabled);
     process_extraction(discovered, rules, extraction)
 }
 
