@@ -138,6 +138,22 @@ fn run_pipeline_invokes_progress_callback_per_file() {
 }
 
 #[test]
+fn parallel_file_processing_preserves_input_order() {
+    let dir = common::temp_dir();
+    let a = common::docx_with_text(dir.path(), "a.docx", "Alpha: $1.00");
+    let b = common::docx_with_text(dir.path(), "b.docx", "Beta: $2.00");
+    let c = common::docx_with_text(dir.path(), "c.docx", "Gamma: $3.00");
+    let result = run_pipeline(&[c, a, b], &default_rules(), true, None, None);
+    let names: Vec<&str> = result
+        .documents
+        .iter()
+        .map(|d| d.display_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["c.docx", "a.docx", "b.docx"]);
+    assert_eq!(result.grand_total, dec("6.00"));
+}
+
+#[test]
 fn run_pipeline_cancel_flag_set_mid_run_stops_after_current_file() {
     let dir = common::temp_dir();
     let docx = common::simple_docx(dir.path());

@@ -6,11 +6,62 @@
 //! traced back to a crop of the page for review.
 
 use std::process::Command;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 use image::RgbImage;
 
 use crate::extractors::base::{BoundingBox, PositionedToken};
 use crate::ocr_setup;
+
+/// Maximum number of OCR render+recognise tasks running at once across the
+/// whole process (all files and all PDF pages). Tesseract is CPU-heavy and
+/// each in-flight page holds a ~25 MB bitmap, so this bounds both CPU
+/// oversubscription and peak memory.
+pub const MAX_CONCURRENT_OCR: usize = 4;
+
+struct OcrLimiter {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+static OCR_LIMITER: OnceLock<OcrLimiter> = OnceLock::new();
+
+/// Held while rendering/OCR-ing a page. Releases a slot on drop.
+pub struct OcrSlot {
+    limiter: &'static OcrLimiter,
+}
+
+impl Drop for OcrSlot {
+    fn drop(&mut self) {
+        let mut active = self
+            .limiter
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        self.limiter.available.notify_one();
+    }
+}
+
+/// Blocks until an OCR concurrency slot is available.
+pub fn acquire_ocr_slot() -> OcrSlot {
+    let limiter: &'static OcrLimiter = OCR_LIMITER.get_or_init(|| OcrLimiter {
+        active: Mutex::new(0),
+        available: Condvar::new(),
+    });
+    let mut active = limiter
+        .active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *active >= MAX_CONCURRENT_OCR {
+        active = limiter
+            .available
+            .wait(active)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    *active += 1;
+    OcrSlot { limiter }
+}
 
 /// One synthetic OCR row, mirroring the fields Tesseract's `image_to_data`
 /// produces. Kept for tests and for the TSV parser to build into.
@@ -118,8 +169,18 @@ pub fn tokens_from_tsv(tsv: &str) -> (String, Vec<PositionedToken>) {
     tokens_from_ocr_rows(&rows)
 }
 
-/// OCRs an RGB bitmap into text plus positioned tokens.
+/// OCRs an RGB bitmap into text plus positioned tokens, respecting the
+/// process-wide OCR concurrency limit.
 pub fn read_image(image: &RgbImage) -> Result<(String, Vec<PositionedToken>), String> {
+    let _slot = acquire_ocr_slot();
+    read_image_under_slot(image)
+}
+
+/// OCRs an RGB bitmap when the caller already holds an `OcrSlot` (for
+/// example, a PDF page worker that also needs the slot while rendering).
+pub(crate) fn read_image_under_slot(
+    image: &RgbImage,
+) -> Result<(String, Vec<PositionedToken>), String> {
     let temp_dir = tempfile::Builder::new()
         .prefix("cx_ocr_")
         .tempdir()

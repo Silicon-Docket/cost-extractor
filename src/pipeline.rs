@@ -2,7 +2,9 @@
 
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 
 use chrono::NaiveDate;
 use image::{DynamicImage, ImageFormat, RgbImage};
@@ -405,6 +407,11 @@ pub fn process_single_file(
     process_extraction(discovered, rules, extraction)
 }
 
+/// Independent files in a batch are processed concurrently (bounded to keep
+/// memory/CPU predictable). Inside each file, multi-page OCR already fans out
+/// and shares a global OCR slot limit with other files.
+const MAX_FILE_WORKERS: usize = 4;
+
 pub fn run_pipeline(
     paths: &[PathBuf],
     rules: &[MoneyFormatRule],
@@ -412,24 +419,93 @@ pub fn run_pipeline(
     progress_cb: Option<&dyn Fn(&str)>,
     cancel_flag: Option<&AtomicBool>,
 ) -> PipelineResult {
-    let mut documents: Vec<DocumentResult> = Vec::new();
-
     let Ok(workspace) = TempWorkspace::new() else {
-        return PipelineResult::from_documents(documents);
+        return PipelineResult::from_documents(Vec::new());
     };
     let discovered_files = discover_files(paths, workspace.path());
-
-    for discovered in discovered_files {
-        if let Some(flag) = cancel_flag {
-            if flag.load(Ordering::Relaxed) {
-                break;
-            }
-        }
-        if let Some(cb) = progress_cb {
-            cb(&discovered.display_name);
-        }
-        documents.push(process_single_file(&discovered, rules, ocr_enabled));
+    let file_count = discovered_files.len();
+    if file_count == 0 {
+        return PipelineResult::from_documents(Vec::new());
     }
 
+    let available_parallelism = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let worker_count = available_parallelism.min(MAX_FILE_WORKERS).min(file_count);
+    let mut slots: Vec<Option<DocumentResult>> = (0..file_count).map(|_| None).collect();
+
+    if worker_count <= 1 {
+        for (index, discovered) in discovered_files.iter().enumerate() {
+            if let Some(flag) = cancel_flag {
+                if flag.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            if let Some(cb) = progress_cb {
+                cb(&discovered.display_name);
+            }
+            slots[index] = Some(process_single_file(discovered, rules, ocr_enabled));
+        }
+    } else {
+        let (job_tx, job_rx) = mpsc::channel::<(usize, DiscoveredFile)>();
+        let job_rx = Mutex::new(job_rx);
+        let (result_tx, result_rx) = mpsc::channel::<(usize, DocumentResult)>();
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let result_tx = result_tx.clone();
+                let job_rx = &job_rx;
+                scope.spawn(move || {
+                    loop {
+                        let job = {
+                            let guard = match job_rx.lock() {
+                                Ok(guard) => guard,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            guard.recv()
+                        };
+                        let Ok((index, discovered)) = job else {
+                            break;
+                        };
+                        let document = process_single_file(&discovered, rules, ocr_enabled);
+                        if result_tx.send((index, document)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(result_tx);
+
+            let is_cancelled = || cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed));
+            let mut next_index = 0usize;
+            let mut active = 0usize;
+            while next_index < file_count || active > 0 {
+                while active < worker_count && next_index < file_count && !is_cancelled() {
+                    let discovered = discovered_files[next_index].clone();
+                    if let Some(cb) = progress_cb {
+                        cb(&discovered.display_name);
+                    }
+                    let index = next_index;
+                    next_index += 1;
+                    if job_tx.send((index, discovered)).is_ok() {
+                        active += 1;
+                    }
+                }
+                if active == 0 {
+                    break;
+                }
+                match result_rx.recv() {
+                    Ok((index, document)) => {
+                        slots[index] = Some(document);
+                        active -= 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(job_tx);
+        });
+    }
+
+    let documents: Vec<DocumentResult> = slots.into_iter().flatten().collect();
     PipelineResult::from_documents(documents)
 }

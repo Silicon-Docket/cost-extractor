@@ -74,15 +74,6 @@ fn load_renderer(slot: &mut Option<Renderer>, bytes: &[u8]) -> Result<Renderer, 
     Ok(Rc::clone(slot.as_ref().unwrap()))
 }
 
-fn ocr_page(
-    pdf: &hayro::hayro_syntax::Pdf,
-    page_index: usize,
-) -> Result<(RgbImage, String, Vec<PositionedToken>), String> {
-    let page = render_page(pdf, page_index, OCR_RENDER_SCALE)?;
-    let (text, tokens) = ocr_reader::read_image(&page)?;
-    Ok((page, text, tokens))
-}
-
 fn page_image_factory(
     pdf: Renderer,
     page_index: usize,
@@ -155,13 +146,16 @@ fn ocr_pages_parallel(
                 let mut pdf: Option<hayro::hayro_syntax::Pdf> = None;
                 for index in indices {
                     let result = catch_unwind(AssertUnwindSafe(|| -> PageOcrResult {
+                        // Take the page bitmap only once an OCR slot is free,
+                        // so queued workers do not pile up 25 MB bitmaps.
+                        let _slot = ocr_reader::acquire_ocr_slot();
                         if pdf.is_none() {
                             let loaded = hayro::hayro_syntax::Pdf::new(bytes.to_vec())
                                 .map_err(|e| format!("could not open PDF for rendering: {e:?}"))?;
                             pdf = Some(loaded);
                         }
                         let page = render_page(pdf.as_ref().unwrap(), index, OCR_RENDER_SCALE)?;
-                        ocr_reader::read_image(&page)
+                        ocr_reader::read_image_under_slot(&page)
                     }))
                     .unwrap_or_else(|_| Err("OCR panicked".to_string()));
                     let _ = tx.send((index, result));
@@ -253,8 +247,10 @@ fn extract_internal(
             (pdf, None, ocr_text, tokens)
         } else {
             let ocr_result = catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
+                let _slot = ocr_reader::acquire_ocr_slot();
                 let pdf = load_renderer(&mut renderer, &bytes)?;
-                let (page, text, tokens) = ocr_page(&pdf, index)?;
+                let page = render_page(&pdf, index, OCR_RENDER_SCALE)?;
+                let (text, tokens) = ocr_reader::read_image_under_slot(&page)?;
                 Ok((pdf, page, text, tokens))
             }))
             .unwrap_or_else(|_| Err("OCR panicked".to_string()));
