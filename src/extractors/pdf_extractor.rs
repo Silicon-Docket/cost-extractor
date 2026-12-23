@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::mpsc;
 
 use image::RgbImage;
+use pdf_extract::{Dictionary, Document, Object, ObjectId};
 
 use crate::extractors::base::{
     ExtractionResult, PageImageFactory, PositionedToken, Provenance, Status, TextSegment,
@@ -94,30 +95,233 @@ fn page_image_factory(
     Rc::new(move || render_page(&pdf, page_index, OCR_RENDER_SCALE))
 }
 
-fn text_layer_pages(bytes: &[u8]) -> Result<Vec<String>, String> {
+struct PageText {
+    text: String,
+    /// True when the page visibly carries text operators/fonts, even if no
+    /// extractor could decode their characters. Such a page must not be
+    /// mistaken for a scanned image-only page.
+    has_text_layer: bool,
+}
+
+fn resolve_dict<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a Dictionary> {
+    match object {
+        Object::Dictionary(dict) => Some(dict),
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        _ => None,
+    }
+}
+
+fn resolve_stream<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a pdf_extract::Stream> {
+    match object {
+        Object::Stream(stream) => Some(stream),
+        Object::Reference(id) => doc.get_object(*id).ok().and_then(|o| o.as_stream().ok()),
+        _ => None,
+    }
+}
+
+fn page_resources<'a>(doc: &'a Document, page_id: ObjectId) -> Option<&'a Dictionary> {
+    let mut current = page_id;
+    for _ in 0..64 {
+        let page = doc.get_dictionary(current).ok()?;
+        if let Ok(resources) = page.get(b"Resources") {
+            if let Some(dict) = resolve_dict(doc, resources) {
+                return Some(dict);
+            }
+        }
+        current = page.get(b"Parent").ok()?.as_reference().ok()?;
+    }
+    None
+}
+
+fn cp1252_char(byte: u8) -> char {
+    match byte {
+        0x80 => '€',
+        0x82 => '‚',
+        0x83 => 'ƒ',
+        0x84 => '„',
+        0x85 => '…',
+        0x86 => '†',
+        0x87 => '‡',
+        0x88 => 'ˆ',
+        0x89 => '‰',
+        0x8A => 'Š',
+        0x8B => '‹',
+        0x8C => 'Œ',
+        0x8E => 'Ž',
+        0x91 => '‘',
+        0x92 => '’',
+        0x93 => '“',
+        0x94 => '”',
+        0x95 => '•',
+        0x96 => '–',
+        0x97 => '—',
+        0x98 => '˜',
+        0x99 => '™',
+        0x9A => 'š',
+        0x9B => '›',
+        0x9C => 'œ',
+        0x9E => 'ž',
+        0x9F => 'Ÿ',
+        b if b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t' => ' ',
+        b => char::from(b),
+    }
+}
+
+fn decode_pdf_string(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    bytes.iter().map(|&b| cp1252_char(b)).collect()
+}
+
+fn extract_fallback_ops(
+    doc: &Document,
+    data: &[u8],
+    resources: Option<&Dictionary>,
+    depth: usize,
+    out: &mut String,
+    saw_text: &mut bool,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(content) = pdf_extract::content::Content::decode(data) else {
+        return;
+    };
+    for operation in &content.operations {
+        match operation.operator.as_str() {
+            "BT" | "ET" | "Td" | "TD" | "T*" => out.push('\n'),
+            "Tj" | "'" | "\"" => {
+                if operation.operator != "Tj" {
+                    out.push('\n');
+                }
+                if let Some(Object::String(bytes, _)) = operation.operands.last() {
+                    out.push_str(&decode_pdf_string(bytes));
+                    *saw_text = true;
+                } else if !operation.operands.is_empty() {
+                    *saw_text = true;
+                }
+            }
+            "TJ" => {
+                if let Some(array) = operation.operands.first().and_then(|o| o.as_array().ok()) {
+                    for item in array {
+                        if let Object::String(bytes, _) = item {
+                            out.push_str(&decode_pdf_string(bytes));
+                            *saw_text = true;
+                        }
+                    }
+                } else if !operation.operands.is_empty() {
+                    *saw_text = true;
+                }
+            }
+            "Do" => {
+                let Some(name) = operation.operands.first().and_then(|o| o.as_name().ok()) else {
+                    continue;
+                };
+                let Some(resources) = resources else { continue };
+                let Some(xobjects) = resources.get(b"XObject").ok() else {
+                    continue;
+                };
+                let Some(xobjects) = resolve_dict(doc, xobjects) else {
+                    continue;
+                };
+                let Ok(xobject) = xobjects.get(name) else {
+                    continue;
+                };
+                let Some(stream) = resolve_stream(doc, xobject) else {
+                    continue;
+                };
+                let is_form = stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|o| o.as_name().ok())
+                    == Some(b"Form");
+                if !is_form {
+                    continue;
+                }
+                let Ok(form_data) = stream.decompressed_content() else {
+                    continue;
+                };
+                let form_resources = stream
+                    .dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(|o| resolve_dict(doc, o))
+                    .or(Some(resources));
+                extract_fallback_ops(doc, &form_data, form_resources, depth + 1, out, saw_text);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn fallback_page_text(doc: &Document, page_id: ObjectId) -> (String, bool) {
+    let mut text = String::new();
+    let mut saw_text = false;
+    let resources = page_resources(doc, page_id);
+    // Decode each content stream separately: a single combined stream can
+    // stop a parser early on an oddity in one stream, skipping later streams
+    // that contain the page's text.
+    for stream_id in doc.get_page_contents(page_id) {
+        let Ok(stream) = doc
+            .get_object(stream_id)
+            .and_then(|object| object.as_stream())
+        else {
+            continue;
+        };
+        let data = stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone());
+        extract_fallback_ops(doc, &data, resources, 0, &mut text, &mut saw_text);
+    }
+    (text, saw_text)
+}
+
+fn text_layer_pages(bytes: &[u8]) -> Result<Vec<PageText>, String> {
     let document = pdf_extract::Document::load_mem(bytes)
         .map_err(|e| format!("corrupt or unreadable PDF: {e}"))?;
     if document.is_encrypted() {
         return Err("password-protected PDF".to_string());
     }
 
-    let page_count = document.get_pages().len();
-    let mut pages = Vec::with_capacity(page_count);
-    for page_num in 1..=page_count as u32 {
-        let extracted = catch_unwind(AssertUnwindSafe(|| {
-            let mut text = String::new();
-            {
-                let mut output = pdf_extract::PlainTextOutput::new(&mut text);
-                pdf_extract::output_doc_page(&document, &mut output, page_num)?;
-            }
-            Ok::<String, pdf_extract::OutputError>(text)
+    let page_map = document.get_pages();
+    let mut pages = Vec::with_capacity(page_map.len());
+    for (page_num, page_id) in page_map {
+        let mut text = String::new();
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let mut output = pdf_extract::PlainTextOutput::new(&mut text);
+            pdf_extract::output_doc_page(&document, &mut output, page_num)
         }));
-        match extracted {
-            Ok(Ok(text)) => pages.push(text),
-            // A page whose text layer can't be read falls through to OCR
-            // rather than failing the whole document.
-            Ok(Err(_)) | Err(_) => pages.push(String::new()),
+
+        let mut has_text_layer = !text.trim().is_empty();
+        if !has_text_layer {
+            // pdf-extract can return nothing (or fail/panic) on some valid
+            // text-bearing PDFs. Decode the text operators directly instead
+            // of misclassifying such a page as scanned and OCR-ing it.
+            let (fallback, saw_text_ops) = fallback_page_text(&document, page_id);
+            if !fallback.trim().is_empty() {
+                text = fallback;
+                has_text_layer = true;
+            } else if saw_text_ops {
+                has_text_layer = true;
+            }
         }
+        pages.push(PageText {
+            text,
+            has_text_layer,
+        });
     }
     Ok(pages)
 }
@@ -192,7 +396,7 @@ fn extract_internal(
         page_texts
             .iter()
             .enumerate()
-            .filter(|(_, text)| text.trim().is_empty())
+            .filter(|(_, page)| page.text.trim().is_empty() && !page.has_text_layer)
             .map(|(index, _)| index)
             .collect()
     } else {
@@ -213,15 +417,22 @@ fn extract_internal(
     let mut renderer: Option<Renderer> = None;
     let mut warnings: Vec<String> = Vec::new();
 
-    for (index, page_text) in page_texts.iter().enumerate() {
+    for (index, page_info) in page_texts.iter().enumerate() {
         let page_number = index + 1;
-        let text = page_text.trim();
+        let text = page_info.text.trim();
         if !text.is_empty() {
             emit(TextSegment::new(text, format!("page {page_number}")));
             continue;
         }
 
         if !ocr_enabled {
+            continue;
+        }
+
+        if page_info.has_text_layer {
+            warnings.push(format!(
+                "page {page_number} has a text layer that could not be decoded; OCR skipped"
+            ));
             continue;
         }
 

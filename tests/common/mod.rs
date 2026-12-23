@@ -173,6 +173,26 @@ pub fn text_pdf(dir: &Path) -> PathBuf {
     path
 }
 
+/// A text PDF whose page lacks `/MediaBox`; `pdf-extract` panics on it,
+/// exercising the fallback text extractor and the "do not OCR pages with a
+/// selectable text layer" path.
+pub fn text_pdf_without_mediabox(dir: &Path) -> PathBuf {
+    let mut pdf = PdfBuilder::new();
+    let catalog = pdf.add("<< /Type /Catalog /Pages 2 0 R >>");
+    let _pages = pdf.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    let _page = pdf.add(
+        "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+    );
+    let _font = pdf
+        .add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    let content = b"BT /F1 12 Tf 72 700 Td (Invoice total: $1,234.56 due) Tj ET";
+    let _contents = pdf.add_stream("", content);
+    let bytes = pdf.finish(catalog, None);
+    let path = dir.join("text_fallback.pdf");
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
 pub fn password_protected_pdf(dir: &Path) -> PathBuf {
     let mut pdf = PdfBuilder::new();
     let catalog = pdf.add("<< /Type /Catalog /Pages 2 0 R >>");

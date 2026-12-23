@@ -96,6 +96,20 @@ fn pdf_extract_captures_text_layer_content_and_provenance() {
 }
 
 #[test]
+fn pdf_with_selectable_text_still_extracts_when_primary_extractor_fails() {
+    let dir = common::temp_dir();
+    let path = common::text_pdf_without_mediabox(dir.path());
+    let result = pdf_extractor::extract(&path, true);
+    assert_eq!(result.status, Status::Ok, "{:?}", result.error_message);
+    assert_eq!(result.segments.len(), 1);
+    let segment = &result.segments[0];
+    assert_eq!(segment.provenance, Provenance::Text);
+    assert!(segment.text.contains("$1,234.56"), "{}", segment.text);
+    let matches = find_money_matches(&segment.text, &default_rules());
+    assert!(matches.iter().any(|m| m.value == dec("1234.56")));
+}
+
+#[test]
 fn pdf_extract_password_protected_returns_distinct_error() {
     let dir = common::temp_dir();
     let path = common::password_protected_pdf(dir.path());
