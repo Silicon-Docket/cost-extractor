@@ -1785,6 +1785,7 @@ impl eframe::App for CostExtractorApp {
 
 pub fn run_gui() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 850.0])
             .with_title("Cost Extractor"),
