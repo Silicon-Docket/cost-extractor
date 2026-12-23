@@ -23,9 +23,11 @@ use crate::revisions::{format_revision_timestamp, record_revision};
 pub type MatchKey = (usize, usize);
 
 /// The optional handwriting model's entry points, swappable in tests.
+pub type HandwritingReadLine = Box<dyn Fn(&image::RgbImage) -> Option<String>>;
+
 pub struct HandwritingBackend {
     pub is_available: Box<dyn Fn() -> bool>,
-    pub read_line: Box<dyn Fn(&image::RgbImage) -> Option<String>>,
+    pub read_line: HandwritingReadLine,
 }
 
 impl Default for HandwritingBackend {
@@ -234,12 +236,9 @@ impl AppState {
         if !(self.handwriting_backend.is_available)() {
             return None;
         }
-        let Some(crop) = self
+        let crop = self
             .get_match(key)
-            .and_then(|m| m.crop_png.as_ref().cloned())
-        else {
-            return None;
-        };
+            .and_then(|m| m.crop_png.as_ref().cloned())?;
         if let Some(cached) = self.second_opinions.get(&key) {
             return cached.clone();
         }
@@ -861,6 +860,12 @@ pub struct CostExtractorApp {
     info_message: Option<String>,
 }
 
+impl Default for CostExtractorApp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CostExtractorApp {
     pub fn new() -> Self {
         Self {
@@ -966,7 +971,7 @@ impl CostExtractorApp {
                 .raw
                 .dropped_files
                 .iter()
-                .filter_map(|file| Some(file.path().to_path_buf()))
+                .map(|file| file.path().to_path_buf())
                 .collect()
         });
         if !dropped.is_empty() {
@@ -1043,10 +1048,10 @@ impl CostExtractorApp {
         self.review_error.clear();
         self.review_note.clear();
         self.review_entry.clear();
-        if let Some(key) = current {
-            if let Some(m) = self.state.get_match(key) {
-                self.review_entry = m.effective_value().to_string();
-            }
+        if let Some(key) = current
+            && let Some(m) = self.state.get_match(key)
+        {
+            self.review_entry = m.effective_value().to_string();
         }
     }
 
@@ -1059,14 +1064,12 @@ impl CostExtractorApp {
         self.category_error.clear();
         self.category_note.clear();
         self.category_entry.clear();
-        if let Some(key) = current {
-            if let Some(m) = self.state.get_match(key) {
-                if m.category_reviewed() {
-                    if let Some(cat) = m.effective_category() {
-                        self.category_entry = cat;
-                    }
-                }
-            }
+        if let Some(key) = current
+            && let Some(m) = self.state.get_match(key)
+            && m.category_reviewed()
+            && let Some(cat) = m.effective_category()
+        {
+            self.category_entry = cat;
         }
     }
 
@@ -1079,14 +1082,12 @@ impl CostExtractorApp {
         self.spend_date_error.clear();
         self.spend_date_note.clear();
         self.spend_date_entry.clear();
-        if let Some(key) = current {
-            if let Some(m) = self.state.get_match(key) {
-                if m.spend_date_reviewed() {
-                    if let Some(date) = m.effective_spend_date() {
-                        self.spend_date_entry = date.format("%m/%d/%Y").to_string();
-                    }
-                }
-            }
+        if let Some(key) = current
+            && let Some(m) = self.state.get_match(key)
+            && m.spend_date_reviewed()
+            && let Some(date) = m.effective_spend_date()
+        {
+            self.spend_date_entry = date.format("%m/%d/%Y").to_string();
         }
     }
 
@@ -1334,10 +1335,9 @@ impl CostExtractorApp {
             if ui
                 .add_enabled(cancel_enabled, egui::Button::new("Cancel"))
                 .clicked()
+                && let Some(worker) = &self.worker
             {
-                if let Some(worker) = &self.worker {
-                    worker.cancel.store(true, Ordering::Relaxed);
-                }
+                worker.cancel.store(true, Ordering::Relaxed);
             }
             let pending = self.state.pending_review_count();
             let review_text = if self.state.can_review() && pending > 0 {

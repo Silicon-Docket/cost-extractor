@@ -200,15 +200,20 @@ pub(crate) fn read_image_under_slot(
     }
 
     let command = ocr_setup::tesseract_command();
-    let tessdata = ocr_setup::get_tessdata_dir();
-    let mut child = Command::new(&command)
+    let mut child = Command::new(&command);
+    child
         .arg("stdin")
         .arg("stdout")
-        .arg("--tessdata-dir")
-        .arg(&tessdata)
         .arg("-l")
         .arg("eng")
-        .arg("tsv")
+        .arg("tsv");
+    // Use the vendored tessdata when present; otherwise let a system
+    // Tesseract install (CI / PATH fallback) use its own default tessdata.
+    let tessdata = ocr_setup::get_tessdata_dir();
+    if tessdata.is_dir() {
+        child.arg("--tessdata-dir").arg(&tessdata);
+    }
+    let mut child = child
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

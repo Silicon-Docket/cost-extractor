@@ -291,6 +291,15 @@ jobs:
         with:
           path: artifacts
 
+      - name: Generate checksums
+        run: |
+          set -euo pipefail
+          {
+            (cd artifacts/windows-build && sha256sum *.zip)
+            (cd artifacts/macos-build && sha256sum *.zip)
+          } > artifacts/SHA256SUMS.txt
+          cat artifacts/SHA256SUMS.txt
+
       - name: Create GitHub Release
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -299,5 +308,6 @@ jobs:
             --repo "${{ github.repository }}" \
             artifacts/windows-build/*.zip \
             artifacts/macos-build/*.zip \
+            artifacts/SHA256SUMS.txt \
             --title "${{ needs.determine-version.outputs.version }}" \
             --generate-notes

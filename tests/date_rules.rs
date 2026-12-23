@@ -161,7 +161,7 @@ fn build_custom_rule_accepts_a_day_first_pattern() {
         0,
     )
     .unwrap();
-    let matches = find_dates("Dated 14.06.2026", &[rule.clone()]);
+    let matches = find_dates("Dated 14.06.2026", std::slice::from_ref(&rule));
     assert_eq!(matches[0].value, Some(d(2026, 6, 14)));
     assert!(!rule.built_in);
     assert!(rule.enabled);

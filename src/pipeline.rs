@@ -234,7 +234,6 @@ fn crop_png(page: Option<&RgbImage>, bbox: Option<BoundingBox>) -> Option<Vec<u8
     DynamicImage::ImageRgb8(crop)
         .write_to(&mut cursor, ImageFormat::Png)
         .ok()?;
-    drop(cursor);
     Some(buffer)
 }
 
@@ -287,16 +286,12 @@ impl<'a> DocumentAccumulator<'a> {
 
         // Render the page at most once per segment, and only if something on
         // it actually needs a picture.
-        let page = if segment.page_image.is_some() && evidences.iter().any(|e| e.is_some()) {
-            match segment.page_image.as_ref().unwrap()() {
-                Ok(image) => Some(image),
-                Err(_) => None,
-            }
-        } else {
-            None
+        let page = match segment.page_image.as_ref() {
+            Some(make_page) if evidences.iter().any(|e| e.is_some()) => make_page().ok(),
+            _ => None,
         };
 
-        for (m, evidence) in found.into_iter().zip(evidences.into_iter()) {
+        for (m, evidence) in found.into_iter().zip(evidences) {
             let bbox = evidence.map(|e| e.bbox);
             let crop = if let Some(e) = evidence {
                 crop_png(page.as_ref(), Some(e.bbox))
@@ -436,10 +431,10 @@ pub fn run_pipeline(
 
     if worker_count <= 1 {
         for (index, discovered) in discovered_files.iter().enumerate() {
-            if let Some(flag) = cancel_flag {
-                if flag.load(Ordering::Relaxed) {
-                    break;
-                }
+            if let Some(flag) = cancel_flag
+                && flag.load(Ordering::Relaxed)
+            {
+                break;
             }
             if let Some(cb) = progress_cb {
                 cb(&discovered.display_name);

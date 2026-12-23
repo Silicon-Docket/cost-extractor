@@ -151,7 +151,7 @@ fn shorthand_kmb_requires_currency_marker() {
 fn build_custom_rule_matches_and_normalizes() {
     let rule =
         build_custom_rule(r"(?P<amount>\d+(?:\.\d{2})?)\s?EUR", Some("Euro amount"), 0).unwrap();
-    let matches = find_money_matches("Cost: 45.00 EUR total", &[rule.clone()]);
+    let matches = find_money_matches("Cost: 45.00 EUR total", std::slice::from_ref(&rule));
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0].value, dec("45.00"));
     assert_eq!(matches[0].rule_id, "custom_0");
@@ -206,7 +206,7 @@ fn custom_pattern_help_example_is_accepted_and_matches_documented_inputs() {
         0,
     )
     .unwrap();
-    let plain = find_money_matches("Fee: 45.00 EUR", &[rule.clone()]);
+    let plain = find_money_matches("Fee: 45.00 EUR", std::slice::from_ref(&rule));
     let shorthand = find_money_matches("Budget: 1.5M EUR", &[rule]);
     assert_eq!(
         plain.iter().map(|m| m.value).collect::<Vec<_>>(),

@@ -304,6 +304,26 @@ uses `eframe`/`egui`.
 cargo build
 ```
 
+### Automation (CI, dependency updates, packaging)
+
+- **CI** (`.github/workflows/ci.yml`) runs on pushes to `main`, pull requests,
+  manual dispatch, and weekly (Monday): `cargo fmt --check`, `cargo clippy -D warnings`,
+  and `cargo test` on Ubuntu, Windows, and macOS, installing Tesseract so OCR
+  tests also run. Concurrency cancels superseded runs.
+- **Dependabot** (`.github/dependabot.yml`) checks Cargo and GitHub Actions
+  dependencies weekly, grouping minor/patch updates.
+- **Release workflow** (`.github/workflows/release.yml`) builds both platforms,
+  runs tests/selftests, and publishes a `SHA256SUMS.txt` alongside the zips.
+- **Local packaging scripts:**
+  - Windows: `powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1`
+  - macOS: `bash scripts/package-macos.sh [--version 1.2.3]`
+
+  Both rebuild the release binary, auto-enable the optional `handwriting`
+  feature when `vendor/trocr/` is populated, bundle Tesseract, and create the
+  zip. Windows finds Tesseract in `vendor\tesseract`, `C:\Program Files\Tesseract-OCR`,
+  or an existing `dist\CostExtractor\tesseract`; use `-SkipBuild`, `-NoHandwriting`,
+  `-NoZip`, or `-TesseractDir <path>` as needed.
+
 ### Vendoring Tesseract OCR (one-time, not checked into git)
 
 The OCR fallback needs a portable Tesseract-OCR install vendored locally
@@ -359,7 +379,9 @@ neither the platform-appropriate vendored `tesseract` binary nor a
 ## Running the tests
 
 ```bash
-cargo test
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
 ```
 
 ## Running from source
@@ -370,19 +392,20 @@ cargo run
 
 ## Building the portable app
 
-```bash
-# Windows
-cargo build --release
-# Then assemble the portable folder: dist\CostExtractor\CostExtractor.exe
-# next to a copy of vendor\tesseract as dist\CostExtractor\tesseract\
-
-# macOS
-cargo build --release
-# Create dist/CostExtractor.app/Contents/{MacOS,Resources}:
-#   Contents/MacOS/CostExtractor        <- target/release/CostExtractor
-#   Contents/Resources/tesseract-macos/ <- vendor/tesseract-macos
-#   Contents/Info.plist (CFBundleShortVersionString, CFBundleExecutable, ...)
+```powershell
+# Windows: builds release, bundles exe + Tesseract + TrOCR (if vendored), zips
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
+
+```bash
+# macOS: builds release, assembles CostExtractor.app, zips
+bash scripts/package-macos.sh --version 1.0.0
+```
+
+Windows output: `dist\CostExtractor\CostExtractor.exe` plus
+`dist\CostExtractor-win64.zip`. macOS output: `dist/CostExtractor.app` plus
+`dist/CostExtractor-macos.zip`. The scripts keep the executable and vendored
+Tesseract in one folder so launch never extracts to temp.
 
 A macOS app built without a version stamp reports `0.0.0` in Finder's Get
 Info — that marks it as a local dev build. Release builds get their version

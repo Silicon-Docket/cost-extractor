@@ -15,13 +15,9 @@ pub const STANDARD_PATTERN: &str = concat!(
     r"|(?<![\w.])(?P<amount2>\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s?(?:US\$|USD|\$)(?![\w.])"
 );
 
-pub const SHORTHAND_PATTERN: &str = concat!(
-    r"(?<![\w.])(?:US\$|USD|\$)\s?(?P<amount>\d+(?:\.\d+)?)\s?(?P<mult>[kK]|[mM]|[bB]|[Tt]housand|[Mm]illion|[Bb]illion)\b"
-);
+pub const SHORTHAND_PATTERN: &str = "(?<![\\w.])(?:US\\$|USD|\\$)\\s?(?P<amount>\\d+(?:\\.\\d+)?)\\s?(?P<mult>[kK]|[mM]|[bB]|[Tt]housand|[Mm]illion|[Bb]illion)\\b";
 
-pub const PAREN_NEG_PATTERN: &str = concat!(
-    r"\(\s?(?:US\$|USD|\$)\s?(?P<amount>\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s?(?P<mult>[kK]|[mM]|[bB]|[Tt]housand|[Mm]illion|[Bb]illion)?\s?\)"
-);
+pub const PAREN_NEG_PATTERN: &str = "\\(\\s?(?:US\\$|USD|\\$)\\s?(?P<amount>\\d{1,3}(?:,\\d{3})*(?:\\.\\d{1,2})?|\\d+(?:\\.\\d{1,2})?)\\s?(?P<mult>[kK]|[mM]|[bB]|[Tt]housand|[Mm]illion|[Bb]illion)?\\s?\\)";
 
 /// Which normalizer turns a regex match into a Decimal value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +63,7 @@ impl std::fmt::Debug for MoneyFormatRule {
 }
 
 impl MoneyFormatRule {
+    #[allow(clippy::too_many_arguments)]
     fn compile(
         id: impl Into<String>,
         label: impl Into<String>,
@@ -340,9 +337,8 @@ pub fn is_pattern_too_slow(compiled: &Regex) -> bool {
     }
     let start = Instant::now();
     for probe in redos_probe_strings() {
-        match compiled.is_match(&probe) {
-            Err(_) => return true,
-            Ok(_) => {}
+        if compiled.is_match(&probe).is_err() {
+            return true;
         }
         if start.elapsed().as_secs_f64() > REDOS_PROBE_TIMEOUT_SECONDS {
             return true;
@@ -441,9 +437,7 @@ fn bare_amount_regex() -> &'static Regex {
     use std::sync::OnceLock;
     static BARE: OnceLock<Regex> = OnceLock::new();
     BARE.get_or_init(|| {
-        Regex::new(concat!(
-            r"^\(?\s*-?\s*(?P<amount>\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?|\d+(?:\.\d{1,2})?)\s*\)?$"
-        ))
+        Regex::new("^\\(?\\s*-?\\s*(?P<amount>\\d{1,3}(?:,\\d{3})+(?:\\.\\d{1,2})?|\\d+(?:\\.\\d{1,2})?)\\s*\\)?$")
         .expect("bare amount regex compiles")
     })
 }

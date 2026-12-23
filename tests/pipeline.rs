@@ -246,7 +246,13 @@ fn the_crop_is_the_region_the_amount_was_read_from() {
     }
     let dir = common::temp_dir();
     let scan = common::scan_image(dir.path());
-    let result = run_pipeline(&[scan.clone()], &default_rules(), true, None, None);
+    let result = run_pipeline(
+        std::slice::from_ref(&scan),
+        &default_rules(),
+        true,
+        None,
+        None,
+    );
     let m = matches_of(&result)[0];
     let crop = image::load_from_memory(m.crop_png.as_ref().unwrap()).unwrap();
     let full = image::open(&scan).unwrap();

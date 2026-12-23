@@ -71,7 +71,7 @@ fn suggest_category_ignores_a_disabled_rule() {
 fn build_custom_rule_matches_and_is_case_insensitive() {
     let rule = build_custom_rule(r"\bpermits?\b", Some("Permits"), 0).unwrap();
     assert_eq!(
-        suggest_category("Building PERMIT fee", &[rule.clone()]),
+        suggest_category("Building PERMIT fee", std::slice::from_ref(&rule)),
         Some("Permits".to_string())
     );
     assert!(rule.enabled);

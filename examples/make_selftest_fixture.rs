@@ -24,12 +24,11 @@ fn load_font() -> Option<fontdue::Font> {
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     ];
     for candidate in candidates {
-        if let Ok(bytes) = fs::read(candidate) {
-            if let Ok(font) =
+        if let Ok(bytes) = fs::read(candidate)
+            && let Ok(font) =
                 fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default())
-            {
-                return Some(font);
-            }
+        {
+            return Some(font);
         }
     }
     None

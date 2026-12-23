@@ -225,12 +225,11 @@ fn load_font() -> Option<fontdue::Font> {
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     ];
     for candidate in candidates {
-        if let Ok(bytes) = fs::read(candidate) {
-            if let Ok(font) =
+        if let Ok(bytes) = fs::read(candidate)
+            && let Ok(font) =
                 fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default())
-            {
-                return Some(font);
-            }
+        {
+            return Some(font);
         }
     }
     None
@@ -331,7 +330,7 @@ pub fn draw_text_image(width: u32, height: u32, text: &str, x: i32, y: i32, px: 
                     if (bits >> (4 - col)) & 1 == 1 {
                         for dy in 0..scale {
                             for dx in 0..scale {
-                                let px_x = cursor_x + col as i32 * scale + dx;
+                                let px_x = cursor_x + col * scale + dx;
                                 let px_y = y + row as i32 * scale + dy;
                                 if px_x >= 0
                                     && px_y >= 0

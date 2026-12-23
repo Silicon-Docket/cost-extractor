@@ -57,7 +57,7 @@ fn render_page(
     let height = pixmap.height() as u32;
     let rgba = pixmap.data_as_u8_slice();
     let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         rgb.extend_from_slice(&px[..3]);
     }
     RgbImage::from_raw(width, height, rgb)
@@ -81,16 +81,14 @@ fn page_image_factory(
     rendered: Option<RgbImage>,
     retain_rendered: bool,
 ) -> PageImageFactory {
-    if retain_rendered {
-        if let Some(image) = rendered {
-            let cache = Rc::new(RefCell::new(Some(image)));
-            return Rc::new(move || {
-                if let Some(image) = cache.borrow_mut().take() {
-                    return Ok(image);
-                }
-                render_page(&pdf, page_index, OCR_RENDER_SCALE)
-            });
-        }
+    if retain_rendered && let Some(image) = rendered {
+        let cache = Rc::new(RefCell::new(Some(image)));
+        return Rc::new(move || {
+            if let Some(image) = cache.borrow_mut().take() {
+                return Ok(image);
+            }
+            render_page(&pdf, page_index, OCR_RENDER_SCALE)
+        });
     }
     Rc::new(move || render_page(&pdf, page_index, OCR_RENDER_SCALE))
 }
@@ -119,14 +117,14 @@ fn resolve_stream<'a>(doc: &'a Document, object: &'a Object) -> Option<&'a pdf_e
     }
 }
 
-fn page_resources<'a>(doc: &'a Document, page_id: ObjectId) -> Option<&'a Dictionary> {
+fn page_resources(doc: &Document, page_id: ObjectId) -> Option<&Dictionary> {
     let mut current = page_id;
     for _ in 0..64 {
         let page = doc.get_dictionary(current).ok()?;
-        if let Ok(resources) = page.get(b"Resources") {
-            if let Some(dict) = resolve_dict(doc, resources) {
-                return Some(dict);
-            }
+        if let Ok(resources) = page.get(b"Resources")
+            && let Some(dict) = resolve_dict(doc, resources)
+        {
+            return Some(dict);
         }
         current = page.get(b"Parent").ok()?.as_reference().ok()?;
     }
@@ -170,14 +168,18 @@ fn cp1252_char(byte: u8) -> char {
 fn decode_pdf_string(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
             .collect();
         return String::from_utf16_lossy(&units);
     }
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
         let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         return String::from_utf16_lossy(&units);
