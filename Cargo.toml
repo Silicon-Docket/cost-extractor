@@ -34,7 +34,7 @@ eframe = { version = "0.38", default-features = false, features = ["glow", "defa
 rfd = "0.18"
 
 ort = { version = "2.0.0-rc.10", optional = true, default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native"] }
-tokenizers = { version = "0.21", optional = true, default-features = false, features = ["onig"] }
+tokenizers = { version = "0.23", optional = true, default-features = false, features = ["onig"] }
 
 [dev-dependencies]
 calamine = "0.40"
