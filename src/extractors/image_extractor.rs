@@ -24,32 +24,38 @@ pub fn extract(path: &Path, ocr_enabled: bool) -> ExtractionResult {
         return ExtractionResult::ok();
     }
 
+    // Validate/decode, flush the OCR bitmap to a temp PNG, then release the
+    // decoded bitmap before OCR runs; only the small compressed file stays on
+    // disk while Tesseract works.
     let rgb = match image::open(path) {
         Ok(img) => img.to_rgb8(),
         Err(e) => {
             return ExtractionResult::error(format!("corrupt or unreadable image: {e}"));
         }
     };
+    let png_file = match ocr_reader::write_png_temp(&rgb) {
+        Ok(file) => file,
+        Err(e) => {
+            return ExtractionResult::error(format!("OCR failed: {e}"));
+        }
+    };
+    drop(rgb);
 
-    let (text, tokens) = match ocr_reader::read_image(&rgb) {
+    let (text, tokens) = match ocr_reader::read_image_file(&png_file) {
         Ok(result) => result,
         Err(e) => {
             return ExtractionResult::error(format!("OCR failed: {e}"));
         }
     };
+    drop(png_file);
 
     if text.is_empty() {
         return ExtractionResult::ok();
     }
 
     let owned_path: PathBuf = path.to_path_buf();
-    let cached_image = Rc::new(std::cell::RefCell::new(Some(rgb)));
-    let page_image: crate::extractors::base::PageImageFactory = Rc::new(move || {
-        if let Some(image) = cached_image.borrow_mut().take() {
-            return Ok(image);
-        }
-        reopen(&owned_path)
-    });
+    let page_image: crate::extractors::base::PageImageFactory =
+        Rc::new(move || reopen(&owned_path));
 
     ExtractionResult {
         status: Status::Ok,

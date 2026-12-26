@@ -364,7 +364,9 @@ pub fn build_workbook(
     let mut workbook = Workbook::new();
 
     {
-        let ws = workbook.add_worksheet();
+        let ws = workbook
+            .add_worksheet_with_constant_memory()
+            .map_err(error_string)?;
         ws.set_name("Summary").map_err(error_string)?;
         write_row(ws, 0, &header_cells(SUMMARY_HEADER))?;
         let mut row = 1u32;
@@ -461,7 +463,9 @@ pub fn build_workbook(
     }
 
     {
-        let ws = workbook.add_worksheet();
+        let ws = workbook
+            .add_worksheet_with_constant_memory()
+            .map_err(error_string)?;
         ws.set_name("Details").map_err(error_string)?;
         write_row(ws, 0, &header_cells(DETAILS_HEADER))?;
         let mut row = 1u32;
@@ -515,7 +519,9 @@ pub fn build_workbook(
     }
 
     {
-        let ws = workbook.add_worksheet();
+        let ws = workbook
+            .add_worksheet_with_constant_memory()
+            .map_err(error_string)?;
         ws.set_name("Categories").map_err(error_string)?;
         write_row(ws, 0, &header_cells(CATEGORIES_HEADER))?;
         for (i, row_cells) in category_summary_rows(result, active_category_rules)
@@ -527,7 +533,9 @@ pub fn build_workbook(
     }
 
     {
-        let ws = workbook.add_worksheet();
+        let ws = workbook
+            .add_worksheet_with_constant_memory()
+            .map_err(error_string)?;
         ws.set_name("Revisions").map_err(error_string)?;
         write_row(ws, 0, &header_cells(REVISIONS_HEADER))?;
         let mut row = 1u32;
@@ -542,7 +550,9 @@ pub fn build_workbook(
     }
 
     {
-        let ws = workbook.add_worksheet();
+        let ws = workbook
+            .add_worksheet_with_constant_memory()
+            .map_err(error_string)?;
         ws.set_name("Spend By Month").map_err(error_string)?;
         write_row(ws, 0, &header_cells(SPEND_BY_MONTH_HEADER))?;
         for (i, row_cells) in spend_by_month_rows(result).into_iter().enumerate() {

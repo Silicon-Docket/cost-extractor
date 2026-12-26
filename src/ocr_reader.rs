@@ -6,7 +6,8 @@
 //! traced back to a crop of the page for review.
 
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Command;
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use image::{ImageEncoder, RgbImage};
@@ -14,22 +15,26 @@ use image::{ImageEncoder, RgbImage};
 use crate::extractors::base::{BoundingBox, PositionedToken};
 use crate::ocr_setup;
 
-/// Maximum number of OCR render+recognise tasks running at once across the
-/// whole process (all files and all PDF pages). Tesseract is CPU-heavy and
-/// each in-flight page holds a ~25 MB bitmap, so this bounds both CPU
-/// oversubscription and peak memory.
+/// Maximum number of OCR recognition tasks running at once across the whole
+/// process.
 pub const MAX_CONCURRENT_OCR: usize = 4;
 
-struct OcrLimiter {
+/// Page rasterization is memory-heavy (~34 MB RGBA pixmap per 300 DPI page),
+/// so render one page at a time while Tesseract runs up to 4 recognitions in
+/// parallel from the PNGs flushed to disk.
+const MAX_CONCURRENT_RENDERS: usize = 1;
+
+struct Limiter {
     active: Mutex<usize>,
     available: Condvar,
 }
 
-static OCR_LIMITER: OnceLock<OcrLimiter> = OnceLock::new();
+static OCR_LIMITER: OnceLock<Limiter> = OnceLock::new();
+static RENDER_LIMITER: OnceLock<Limiter> = OnceLock::new();
 
-/// Held while rendering/OCR-ing a page. Releases a slot on drop.
+/// Held while OCR-ing a page. Releases a slot on drop.
 pub struct OcrSlot {
-    limiter: &'static OcrLimiter,
+    limiter: &'static Limiter,
 }
 
 impl Drop for OcrSlot {
@@ -44,9 +49,25 @@ impl Drop for OcrSlot {
     }
 }
 
-/// Blocks until an OCR concurrency slot is available.
-pub fn acquire_ocr_slot() -> OcrSlot {
-    let limiter: &'static OcrLimiter = OCR_LIMITER.get_or_init(|| OcrLimiter {
+/// Held while rasterizing a page (or image crop) into a bitmap.
+pub struct RenderSlot {
+    limiter: &'static Limiter,
+}
+
+impl Drop for RenderSlot {
+    fn drop(&mut self) {
+        let mut active = self
+            .limiter
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *active = active.saturating_sub(1);
+        self.limiter.available.notify_one();
+    }
+}
+
+fn acquire(limiter: &'static OnceLock<Limiter>, max: usize) -> &'static Limiter {
+    let limiter: &'static Limiter = limiter.get_or_init(|| Limiter {
         active: Mutex::new(0),
         available: Condvar::new(),
     });
@@ -54,14 +75,28 @@ pub fn acquire_ocr_slot() -> OcrSlot {
         .active
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    while *active >= MAX_CONCURRENT_OCR {
+    while *active >= max {
         active = limiter
             .available
             .wait(active)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
     *active += 1;
-    OcrSlot { limiter }
+    limiter
+}
+
+/// Blocks until an OCR concurrency slot is available.
+pub fn acquire_ocr_slot() -> OcrSlot {
+    OcrSlot {
+        limiter: acquire(&OCR_LIMITER, MAX_CONCURRENT_OCR),
+    }
+}
+
+/// Blocks until a bitmap rendering slot is available.
+pub fn acquire_render_slot() -> RenderSlot {
+    RenderSlot {
+        limiter: acquire(&RENDER_LIMITER, MAX_CONCURRENT_RENDERS),
+    }
 }
 
 /// One synthetic OCR row, mirroring the fields Tesseract's `image_to_data`
@@ -170,22 +205,18 @@ pub fn tokens_from_tsv(tsv: &str) -> (String, Vec<PositionedToken>) {
     tokens_from_ocr_rows(&rows)
 }
 
-/// OCRs an RGB bitmap into text plus positioned tokens, respecting the
-/// process-wide OCR concurrency limit.
-pub fn read_image(image: &RgbImage) -> Result<(String, Vec<PositionedToken>), String> {
-    let _slot = acquire_ocr_slot();
-    read_image_under_slot(image)
-}
-
-/// OCRs an RGB bitmap when the caller already holds an `OcrSlot` (for
-/// example, a PDF page worker that also needs the slot while rendering).
-pub(crate) fn read_image_under_slot(
-    image: &RgbImage,
-) -> Result<(String, Vec<PositionedToken>), String> {
-    let mut png_bytes = Vec::new();
+/// Encodes an RGB bitmap to a PNG file in the temp directory and returns its
+/// path. The file is deleted automatically when the returned `TempPath` is
+/// dropped.
+pub(crate) fn write_png_temp(image: &RgbImage) -> Result<tempfile::TempPath, String> {
+    let mut file = tempfile::Builder::new()
+        .prefix("cx_ocr_")
+        .suffix(".png")
+        .tempfile()
+        .map_err(|e| format!("could not create OCR temp file: {e}"))?;
     {
         let encoder = image::codecs::png::PngEncoder::new_with_quality(
-            &mut png_bytes,
+            file.as_file_mut(),
             image::codecs::png::CompressionType::Fast,
             image::codecs::png::FilterType::Adaptive,
         );
@@ -197,43 +228,45 @@ pub(crate) fn read_image_under_slot(
                 image::ExtendedColorType::Rgb8,
             )
             .map_err(|e| format!("could not prepare image for OCR: {e}"))?;
+        file.as_file_mut()
+            .flush()
+            .map_err(|e| format!("could not flush image for OCR: {e}"))?;
     }
+    Ok(file.into_temp_path())
+}
 
+/// Writes already-encoded PNG bytes to a temp file on disk.
+pub(crate) fn write_png_bytes_temp(bytes: &[u8]) -> Result<tempfile::TempPath, String> {
+    let mut file = tempfile::Builder::new()
+        .prefix("cx_page_")
+        .suffix(".png")
+        .tempfile()
+        .map_err(|e| format!("could not create OCR temp file: {e}"))?;
+    file.as_file_mut()
+        .write_all(bytes)
+        .map_err(|e| format!("could not flush image for OCR: {e}"))?;
+    file.as_file_mut()
+        .flush()
+        .map_err(|e| format!("could not flush image for OCR: {e}"))?;
+    Ok(file.into_temp_path())
+}
+
+fn run_tesseract_file(path: &Path) -> Result<(String, Vec<PositionedToken>), String> {
     let command = ocr_setup::tesseract_command();
-    let mut child = Command::new(&command);
-    child
-        .arg("stdin")
-        .arg("stdout")
-        .arg("-l")
-        .arg("eng")
-        .arg("tsv");
+    let mut cmd = Command::new(&command);
+    cmd.arg(path).arg("stdout");
     // Use the vendored tessdata when present; otherwise let a system
     // Tesseract install (CI / PATH fallback) use its own default tessdata.
     let tessdata = ocr_setup::get_tessdata_dir();
     if tessdata.is_dir() {
-        child.arg("--tessdata-dir").arg(&tessdata);
+        cmd.arg("--tessdata-dir").arg(&tessdata);
     }
-    let mut child = child
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    cmd.arg("-l").arg("eng").arg("tsv");
+    let output = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
         .map_err(|e| format!("could not run tesseract ({}): {e}", command.display()))?;
-    let mut child_stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "could not open tesseract stdin".to_string())?;
-
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || -> std::io::Result<()> {
-            child_stdin.write_all(&png_bytes)?;
-            child_stdin.flush()
-        });
-        let output = child.wait_with_output();
-        let _ = writer.join();
-        output
-    })
-    .map_err(|e| format!("could not run tesseract ({}): {e}", command.display()))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -246,4 +279,26 @@ pub(crate) fn read_image_under_slot(
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     Ok(tokens_from_tsv(&stdout))
+}
+
+/// OCRs an RGB bitmap into text plus positioned tokens, respecting the
+/// process-wide OCR concurrency limit. The bitmap is flushed to a temp PNG on
+/// disk before Tesseract runs.
+pub fn read_image(image: &RgbImage) -> Result<(String, Vec<PositionedToken>), String> {
+    let _slot = acquire_ocr_slot();
+    let temp = write_png_temp(image)?;
+    run_tesseract_file(&temp)
+}
+
+/// OCRs a PNG temp file on disk, acquiring an OCR slot itself.
+pub(crate) fn read_image_file(path: &Path) -> Result<(String, Vec<PositionedToken>), String> {
+    let _slot = acquire_ocr_slot();
+    run_tesseract_file(path)
+}
+
+/// OCRs a PNG temp file when the caller already holds an OCR slot.
+pub(crate) fn read_image_file_under_slot(
+    path: &Path,
+) -> Result<(String, Vec<PositionedToken>), String> {
+    run_tesseract_file(path)
 }

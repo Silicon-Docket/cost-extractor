@@ -1,13 +1,12 @@
 //! Extracts text segments from a PDF: text layer first, OCR fallback per page.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{self, AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Once};
 
 use image::RgbImage;
 use pdf_extract::{Dictionary, Document, Object, ObjectId};
@@ -25,11 +24,11 @@ const OCR_RENDER_SCALE: f64 = 300.0 / 72.0;
 /// page holds a ~25 MB 300 DPI bitmap).
 const MAX_OCR_WORKERS: usize = 4;
 
-fn render_page(
+fn render_pixmap(
     pdf: &hayro::hayro_syntax::Pdf,
     page_index: usize,
     scale: f64,
-) -> Result<RgbImage, String> {
+) -> Result<hayro::vello_cpu::Pixmap, String> {
     let pages = pdf.pages();
     let page = pages
         .get(page_index)
@@ -43,26 +42,53 @@ fn render_page(
         y_scale: scale as f32,
         bg_color: hayro::vello_cpu::color::palette::css::WHITE,
     };
-    let pixmap = hayro::render(
+    Ok(hayro::render(
         page,
         &cache,
         &interpreter_settings,
         &render_settings,
         &pixmap_settings,
-    );
+    ))
+}
 
-    // The pixmap is opaque (rendered over a white background), so its
-    // premultiplied RGBA bytes are already the RGB pixels we need. Copying
-    // them directly avoids a PNG encode/decode round-trip per page.
+fn render_page(
+    pdf: &hayro::hayro_syntax::Pdf,
+    page_index: usize,
+    scale: f64,
+) -> Result<RgbImage, String> {
+    let _render_slot = ocr_reader::acquire_render_slot();
+    let pixmap = render_pixmap(pdf, page_index, scale)?;
     let width = pixmap.width() as u32;
     let height = pixmap.height() as u32;
-    let rgba = pixmap.data_as_u8_slice();
-    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in rgba.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&px[..3]);
+    match pixmap.try_take_rgb8(hayro::vello_cpu::peniko::ImageAlphaType::Alpha) {
+        hayro::vello_cpu::Pixels::Rgb8(data) => RgbImage::from_raw(width, height, data)
+            .ok_or_else(|| "rendered page dimensions did not match pixel buffer".to_string()),
+        hayro::vello_cpu::Pixels::Rgba8(data) => {
+            let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+            for px in data.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            RgbImage::from_raw(width, height, rgb)
+                .ok_or_else(|| "rendered page dimensions did not match pixel buffer".to_string())
+        }
     }
-    RgbImage::from_raw(width, height, rgb)
-        .ok_or_else(|| "rendered page dimensions did not match pixel buffer".to_string())
+}
+
+/// Renders one page and flushes its PNG to a temp file on disk before OCR,
+/// so only one raw raster is resident at a time and Tesseract reads from disk.
+fn render_page_png_temp(
+    pdf: &hayro::hayro_syntax::Pdf,
+    page_index: usize,
+    scale: f64,
+) -> Result<tempfile::TempPath, String> {
+    let _render_slot = ocr_reader::acquire_render_slot();
+    let pixmap = render_pixmap(pdf, page_index, scale)?;
+    let png = pixmap
+        .into_png()
+        .map_err(|e| format!("could not encode rendered page: {e:?}"))?;
+    let path = ocr_reader::write_png_bytes_temp(&png)?;
+    drop(png);
+    Ok(path)
 }
 
 type Renderer = Arc<hayro::hayro_syntax::Pdf>;
@@ -73,21 +99,7 @@ fn load_renderer(bytes: Vec<u8>) -> Result<Renderer, String> {
         .map_err(|e| format!("could not open PDF for rendering: {e:?}"))
 }
 
-fn page_image_factory(
-    pdf: Renderer,
-    page_index: usize,
-    rendered: Option<RgbImage>,
-    retain_rendered: bool,
-) -> PageImageFactory {
-    if retain_rendered && let Some(image) = rendered {
-        let cache = Rc::new(RefCell::new(Some(image)));
-        return Rc::new(move || {
-            if let Some(image) = cache.borrow_mut().take() {
-                return Ok(image);
-            }
-            render_page(&pdf, page_index, OCR_RENDER_SCALE)
-        });
-    }
+fn page_image_factory(pdf: Renderer, page_index: usize) -> PageImageFactory {
     Rc::new(move || render_page(&pdf, page_index, OCR_RENDER_SCALE))
 }
 
@@ -682,7 +694,27 @@ fn fallback_page_text(doc: &Document, page_id: ObjectId) -> (String, bool) {
     (text, saw_text)
 }
 
+/// `pdf-extract` panics on several valid-but-unsupported PDF constructs
+/// (e.g. GBK/CJK font encodings, malformed Type3 fonts). We catch those panics
+/// per page and use the fallback extractor, so silence just those expected
+/// panic messages instead of printing them to the console.
+fn install_quiet_pdf_extract_panic_hook() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            let from_pdf_extract = info
+                .location()
+                .is_some_and(|location| location.file().contains("pdf-extract"));
+            if !from_pdf_extract {
+                previous(info);
+            }
+        }));
+    });
+}
+
 fn text_layer_pages(bytes: &[u8]) -> Result<Vec<PageText>, String> {
+    install_quiet_pdf_extract_panic_hook();
     let document = pdf_extract::Document::load_mem(bytes)
         .map_err(|e| format!("corrupt or unreadable PDF: {e}"))?;
     if document.is_encrypted() {
@@ -742,11 +774,12 @@ fn ocr_pages_parallel(
             scope.spawn(move || {
                 for index in indices {
                     let result = catch_unwind(AssertUnwindSafe(|| -> PageOcrResult {
-                        // Take the page bitmap only once an OCR slot is free,
-                        // so queued workers do not pile up 25 MB bitmaps.
+                        // Render to a temp PNG on disk first, release the raw
+                        // raster, then wait for an OCR slot to run Tesseract
+                        // against the file.
+                        let page_file = render_page_png_temp(pdf, index, OCR_RENDER_SCALE)?;
                         let _slot = ocr_reader::acquire_ocr_slot();
-                        let page = render_page(pdf, index, OCR_RENDER_SCALE)?;
-                        ocr_reader::read_image_under_slot(&page)
+                        ocr_reader::read_image_file_under_slot(&page_file)
                     }))
                     .unwrap_or_else(|_| Err("OCR panicked".to_string()));
                     let _ = tx.send((index, result));
@@ -761,7 +794,6 @@ fn ocr_pages_parallel(
 fn extract_internal(
     path: &Path,
     ocr_enabled: bool,
-    retain_rendered_page: bool,
     emit: &mut dyn FnMut(TextSegment),
 ) -> (Status, Option<String>) {
     let bytes = match fs::read(path) {
@@ -833,48 +865,41 @@ fn extract_internal(
             continue;
         }
 
-        let (pdf, rendered_page, ocr_text, tokens) = if let Some(results) = &parallel_results {
+        let pdf = match &renderer_result {
+            Some(Ok(pdf)) => Arc::clone(pdf),
+            Some(Err(e)) => {
+                warnings.push(format!("OCR failed on page {page_number}: {e}"));
+                continue;
+            }
+            None => {
+                warnings.push(format!(
+                    "OCR failed on page {page_number}: renderer unavailable"
+                ));
+                continue;
+            }
+        };
+
+        let (ocr_text, tokens) = if let Some(results) = &parallel_results {
             let result = results
                 .get(&index)
                 .cloned()
                 .unwrap_or_else(|| Err("OCR worker produced no result".to_string()));
-            let (ocr_text, tokens) = match result {
+            match result {
                 Ok(result) => result,
                 Err(e) => {
                     warnings.push(format!("OCR failed on page {page_number}: {e}"));
                     continue;
                 }
-            };
-            let Some(Ok(pdf)) = &renderer_result else {
-                warnings.push(format!(
-                    "OCR failed on page {page_number}: renderer unavailable"
-                ));
-                continue;
-            };
-            (Arc::clone(pdf), None, ocr_text, tokens)
+            }
         } else {
-            let pdf = match &renderer_result {
-                Some(Ok(pdf)) => Arc::clone(pdf),
-                Some(Err(e)) => {
-                    warnings.push(format!("OCR failed on page {page_number}: {e}"));
-                    continue;
-                }
-                None => {
-                    warnings.push(format!(
-                        "OCR failed on page {page_number}: renderer unavailable"
-                    ));
-                    continue;
-                }
-            };
             let ocr_result = catch_unwind(AssertUnwindSafe(|| -> Result<_, String> {
+                let page_file = render_page_png_temp(&pdf, index, OCR_RENDER_SCALE)?;
                 let _slot = ocr_reader::acquire_ocr_slot();
-                let page = render_page(&pdf, index, OCR_RENDER_SCALE)?;
-                let (text, tokens) = ocr_reader::read_image_under_slot(&page)?;
-                Ok((page, text, tokens))
+                ocr_reader::read_image_file_under_slot(&page_file)
             }))
             .unwrap_or_else(|_| Err("OCR panicked".to_string()));
             match ocr_result {
-                Ok((page, text, tokens)) => (pdf, Some(page), text, tokens),
+                Ok(result) => result,
                 Err(e) => {
                     warnings.push(format!("OCR failed on page {page_number}: {e}"));
                     continue;
@@ -886,7 +911,7 @@ fn extract_internal(
             continue;
         }
 
-        let page_image = page_image_factory(pdf, index, rendered_page, retain_rendered_page);
+        let page_image = page_image_factory(pdf, index);
         emit(TextSegment {
             text: ocr_text,
             location: format!("page {page_number}"),
@@ -912,9 +937,8 @@ fn extract_internal(
 
 pub fn extract(path: &Path, ocr_enabled: bool) -> ExtractionResult {
     let mut segments: Vec<TextSegment> = Vec::new();
-    let (status, error_message) = extract_internal(path, ocr_enabled, false, &mut |segment| {
-        segments.push(segment)
-    });
+    let (status, error_message) =
+        extract_internal(path, ocr_enabled, &mut |segment| segments.push(segment));
     ExtractionResult {
         status,
         segments,
@@ -931,7 +955,7 @@ pub fn extract_streaming(
     ocr_enabled: bool,
     emit: &mut dyn FnMut(TextSegment),
 ) -> (Status, Option<String>) {
-    extract_internal(path, ocr_enabled, true, emit)
+    extract_internal(path, ocr_enabled, emit)
 }
 
 #[cfg(test)]
