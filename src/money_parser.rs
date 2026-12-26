@@ -204,6 +204,14 @@ pub fn default_rules() -> Vec<MoneyFormatRule> {
         .clone()
 }
 
+fn contains_currency_marker(text: &str) -> bool {
+    text.contains('$')
+        || text
+            .as_bytes()
+            .windows(3)
+            .any(|window| window.eq_ignore_ascii_case(b"usd"))
+}
+
 struct Candidate {
     rule_id: String,
     raw_text: String,
@@ -217,6 +225,9 @@ pub fn find_money_matches(text: &str, rules: &[MoneyFormatRule]) -> Vec<MoneyMat
     let mut candidates: Vec<Candidate> = Vec::new();
     for rule in rules {
         if !rule.enabled {
+            continue;
+        }
+        if rule.kind != NormalizerKind::Generic && !contains_currency_marker(text) {
             continue;
         }
         for caps in rule.compiled.captures_iter(text) {

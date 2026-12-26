@@ -238,13 +238,18 @@ fn crop_png(page: Option<&RgbImage>, bbox: Option<BoundingBox>) -> Option<Vec<u8
 }
 
 /// The single line of `text` that offset `start` falls in.
-pub fn line_containing(text: &str, start: usize) -> &str {
+pub fn line_bounds(text: &str, start: usize) -> (usize, usize) {
     let start = start.min(text.len());
     let line_start = text[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
     let line_end = text[start..]
         .find('\n')
         .map(|i| start + i)
         .unwrap_or(text.len());
+    (line_start, line_end)
+}
+
+pub fn line_containing(text: &str, start: usize) -> &str {
+    let (line_start, line_end) = line_bounds(text, start);
     &text[line_start..line_end]
 }
 
@@ -291,12 +296,24 @@ impl<'a> DocumentAccumulator<'a> {
             _ => None,
         };
 
+        // Matches are sorted by start offset, so consecutive matches on the
+        // same line reuse the already-located bounds instead of rescanning
+        // the segment text backwards and forwards per match.
+        let mut cached_line: Option<(usize, usize)> = None;
         for (m, evidence) in found.into_iter().zip(evidences) {
             let bbox = evidence.map(|e| e.bbox);
             let crop = if let Some(e) = evidence {
                 crop_png(page.as_ref(), Some(e.bbox))
             } else {
                 None
+            };
+            let (line_start, line_end) = match cached_line {
+                Some((start, end)) if m.start >= start && m.start < end => (start, end),
+                _ => {
+                    let bounds = line_bounds(&segment.text, m.start);
+                    cached_line = Some(bounds);
+                    bounds
+                }
             };
             let mut record = MatchRecord::new(
                 self.display_name.to_string(),
@@ -310,7 +327,7 @@ impl<'a> DocumentAccumulator<'a> {
             record.bbox = bbox;
             record.render_scale = segment.render_scale;
             record.crop_png = crop;
-            record.line_text = line_containing(&segment.text, m.start).to_string();
+            record.line_text = segment.text[line_start..line_end].to_string();
             record.doc_offset = self.doc_cursor + m.start;
             self.matches.push(record);
         }

@@ -1382,34 +1382,45 @@ impl CostExtractorApp {
         ui.group(|ui| {
             ui.strong("Preview");
             let rows = self.state.preview_rows_shared();
-            egui::ScrollArea::both()
-                .id_salt("preview_scroll")
-                .max_height(280.0)
-                .show(ui, |ui| {
-                    egui::Grid::new("preview_grid")
-                        .striped(true)
-                        .show(ui, |ui| {
-                            for header in [
-                                "Source File",
-                                "Location",
-                                "Matched Text",
-                                "Rule",
-                                "Value",
-                                "Status",
-                                "Read As",
-                                "Confidence",
-                                "Review",
-                            ] {
-                                ui.strong(header);
-                            }
-                            ui.end_row();
-                            for row in rows.iter() {
-                                for cell in row {
-                                    ui.label(cell);
-                                }
-                                ui.end_row();
-                            }
+            let mut table = egui_extras::TableBuilder::new(ui)
+                .striped(true)
+                .resizable(true)
+                .max_scroll_height(280.0)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+            for width in [130.0, 110.0, 150.0, 100.0, 80.0, 70.0, 65.0, 75.0, 70.0] {
+                table = table.column(
+                    egui_extras::Column::initial(width)
+                        .at_least(50.0)
+                        .clip(true),
+                );
+            }
+            table
+                .header(20.0, |mut header| {
+                    for label in [
+                        "Source File",
+                        "Location",
+                        "Matched Text",
+                        "Rule",
+                        "Value",
+                        "Status",
+                        "Read As",
+                        "Confidence",
+                        "Review",
+                    ] {
+                        header.col(|ui| {
+                            ui.strong(label);
                         });
+                    }
+                })
+                .body(|body| {
+                    body.rows(18.0, rows.len(), |mut row| {
+                        let cells = &rows[row.index()];
+                        for cell in cells {
+                            row.col(|ui| {
+                                ui.add(egui::Label::new(cell.as_str()).truncate());
+                            });
+                        }
+                    });
                 });
         });
     }

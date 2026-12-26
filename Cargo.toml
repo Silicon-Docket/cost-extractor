@@ -31,6 +31,7 @@ pdf-extract = "0.12"
 tempfile = "3"
 rust_xlsxwriter = "0.107"
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "system_fonts", "accesskit", "clipboard", "links", "x11", "wayland"] }
+egui_extras = { version = "0.38", default-features = false }
 rfd = "0.18"
 
 ort = { version = "2.0.0-rc.10", optional = true, default-features = false, features = ["std", "download-binaries", "copy-dylibs", "tls-native"] }
