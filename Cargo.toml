@@ -38,7 +38,7 @@ ort = { version = "2.0.0-rc.10", optional = true, default-features = false, feat
 tokenizers = { version = "0.21", optional = true, default-features = false, features = ["onig"] }
 
 [dev-dependencies]
-calamine = "0.40"
+calamine = "0.41"
 fontdue = "0.9"
 
 [profile.release]
